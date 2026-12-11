@@ -9,6 +9,26 @@ CAPTION_CELL = 21
 # ui_field.crbpj body casts 0xf01c and 0xdae4, and 23 fixed cinematic cells.
 WIDTH_PX = {'dialogue': 483, 'radio': 462, 'caption': 23 * CAPTION_CELL}
 
+_SENTENCE_ENDINGS = frozenset('.!?…')
+_CLAUSE_ENDINGS = frozenset(',;:')
+_CLOSERS = frozenset(")]}\'\"”’»›")
+
+
+def _boundary_reward(word):
+    """Prefer complete sentence and clause boundaries over width symmetry."""
+    for item in reversed(word):
+        if len(item) < 2 or item[0] != 'ch':
+            continue
+        value = item[1]
+        if value in _CLOSERS:
+            continue
+        if value in _SENTENCE_ENDINGS:
+            return 180
+        if value in _CLAUSE_ENDINGS:
+            return 72
+        return 0
+    return 0
+
 _SCRIPT_CAPTION = re.compile(rb'ShowCaption[ \t]*:[ \t]*\w+[ \t]*\.rmd[ \t]*,[ \t]*(\d+)')
 _SCRIPT_DIALOGUE = re.compile(rb'ShowMessage[ \t]*:[ \t]*\w+[ \t]*\.rmd[ \t]*,[^,\x00\r\n]*,[ \t]*(\d+)')
 _TIMED_CAPTION = re.compile(rb'^key\d+,\s*\d+,\s*\d+,\s*(\d+)', re.M)
@@ -132,33 +152,34 @@ def _wrap_words(words, separators, measure, context):
             max(width(0, i), width(i, count)), width(0, i) < width(i, count)))
         return flat[:ends[cut - 1]] + [('nl',)] + flat[starts[cut]:ends[-1]]
 
-    # A gentle taper gives the last row enough words to read as a phrase.
-    # Favor a nearby sentence/clause boundary over breaking a phrase.
+    # Keep a gentle visual taper, but do not make descending widths a fit rule.
+    # Sentence boundaries should outweigh small differences from the ideal line width.
     total = width(0, count)
     @lru_cache(None)
-    def plan(start, remaining, upper, rows):
+    def plan(start, remaining, rows):
         if remaining == 1:
-            return (0, (count,)) if width(start, count) <= upper else None
+            return (0, (count,)) if width(start, count) <= limit else None
         weight = (0.58,) if rows == 2 else (0.43, 0.33)
         ideal = total * weight[rows - remaining]
         best = None
         for stop in range(count - remaining + 1, start, -1):
             px = width(start, stop)
-            if px <= upper:
-                tail = plan(stop, remaining - 1, px - 1, rows)
+            if px <= limit:
+                tail = plan(stop, remaining - 1, rows)
                 if tail:
-                    last = words[stop - 1][-1]
-                    punctuation = last[0] == 'ch' and last[1] in '.!?…,:;'
-                    cost = abs(px - ideal) + tail[0] - (28 if punctuation else 0)
+                    next_width = width(stop, tail[1][0])
+                    taper_penalty = min(18, max(0, next_width - px) * 0.04)
+                    reward = _boundary_reward(words[stop - 1])
+                    cost = abs(px - ideal) + tail[0] + taper_penalty - reward
                     if best is None or cost < best[0]:
                         best = (cost, (stop,) + tail[1])
         return best
 
     # A failed fit is returned at full width so the encoder retries with a
-    # smaller font. Every successful multiline layout is strictly descending.
+    # smaller font. Sentence and clause boundaries may produce a wider later row.
     stops = None
     for lines in range(2, min(3, count) + 1):
-        candidate = plan(0, lines, limit, lines)
+        candidate = plan(0, lines, lines)
         if candidate:
             stops = candidate[1]
             break
